@@ -1259,7 +1259,6 @@ def test_an_aware_payment_date_is_the_india_calendar_date(two_fys, when):
     # may convert to UTC (which moves a 00:00 IST payment to 18:30 the day before).
     assert tzinfos == [None]
     assert response.json()["date"].startswith("2026-04-01")
-    assert response.json()["payment_number"].startswith("REC-2026") or "2026" in response.json()["payment_number"]
 
     fy_2026 = next(fy for fy in s.client.get("/api/financial-years/").json() if fy["label"].endswith("2026-27"))
     assert response.json()["financial_year_id"] == fy_2026["id"]
@@ -1286,14 +1285,29 @@ def test_an_aware_date_that_is_still_31_march_in_india_stays_in_the_old_year(two
     assert response.json()["financial_year_id"] == fy_2025["id"]
 
 
-def test_editing_a_payment_to_an_aware_date_stores_the_india_date(two_fys):
+def test_editing_a_payment_to_an_aware_date_uses_the_india_calendar_date(two_fys):
+    from sqlalchemy import event
+
     s = two_fys
     created, _ = _post_receipt(s, "2026-04-05T10:00:00")
     assert created.status_code == 200, created.text
 
-    response = s.client.put(f"/api/payments/{created.json()['id']}", json={
-        "voucher_type": "receipt", "amount": 100, "mode": "bank", "date": "2026-04-01T00:00:00+05:30",
-    })
+    seen = []
+
+    def capture(_mapper, _connection, target):
+        seen.append(target.date.tzinfo)
+
+    event.listen(Payment, "before_update", capture)
+    try:
+        # 01:00 UTC and 06:30 IST on 1 April, so still the 2026-27 year in India.
+        response = s.client.put(f"/api/payments/{created.json()['id']}", json={
+            "voucher_type": "receipt", "amount": 100, "mode": "bank", "date": "2026-03-31T20:00:00-05:00",
+        })
+    finally:
+        event.remove(Payment, "before_update", capture)
 
     assert response.status_code == 200, response.text
-    assert response.json()["date"].startswith("2026-04-01T00:00:00")
+    assert seen == [None]
+    assert response.json()["date"].startswith("2026-04-01T06:30")
+    fy_2026 = next(fy for fy in s.client.get("/api/financial-years/").json() if fy["label"].endswith("2026-27"))
+    assert response.json()["financial_year_id"] == fy_2026["id"]

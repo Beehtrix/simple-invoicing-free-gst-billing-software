@@ -3,13 +3,13 @@ import csv
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO, StringIO
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy import case, func, or_
+from sqlalchemy import and_, case, func, not_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -418,6 +418,15 @@ def _build_ledger_statement_data(
 ) -> LedgerStatementData:
     period_start = datetime.combine(from_date, time.min)
     period_end = datetime.combine(to_date, time.max)
+    # The opening balance voucher sits at the start of the financial year. When a
+    # statement starts that very day the voucher is the statement's opening, not
+    # a period debit or credit, so it is counted with the earlier entries (#1315).
+    first_day_end = period_start + timedelta(days=1)
+    is_opening_on_first_day = and_(
+        Payment.voucher_type == "opening_balance",
+        Payment.date >= period_start,
+        Payment.date < first_day_end,
+    )
 
     opening_totals = (
         _active_invoices_query(db, company_id=company_id)
@@ -439,7 +448,7 @@ def _build_ledger_statement_data(
         func.coalesce(func.sum(case((((Payment.voucher_type == "opening_balance") & (Payment.amount < 0)), -Payment.amount), else_=0)), 0),
         )
         .filter(Payment.ledger_id == ledger.id)
-        .filter(Payment.date < period_start)
+        .filter(or_(Payment.date < period_start, is_opening_on_first_day))
         .one()
     )
 
@@ -474,6 +483,7 @@ def _build_ledger_statement_data(
         .filter(Payment.ledger_id == ledger.id)
         .filter(Payment.date >= period_start)
         .filter(Payment.date <= period_end)
+        .filter(not_(is_opening_on_first_day))
         .order_by(Payment.date.asc(), Payment.id.asc())
         .all()
     )

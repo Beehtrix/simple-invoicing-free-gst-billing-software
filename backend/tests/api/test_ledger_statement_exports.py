@@ -253,3 +253,103 @@ def test_statement_pdf_downloads_for_a_non_latin_ledger_name(client, db_session)
         'attachment; filename="statement_Traders_2026-04-01_2026-04-30.pdf"'
     )
     assert response.content.startswith(b"%PDF")
+
+
+FY = {"from_date": "2026-04-01", "to_date": "2027-03-31"}
+
+
+def _seed_opening_voucher_ledger(db_session, opening=1000.10, mid_year_receipt=False) -> Buyer:
+    """Opening voucher at the financial year's start, as the ledger form creates it."""
+    user = User(id=1, email="test@example.com", full_name="Test Admin", hashed_password="test-hash", role=UserRole.admin)
+    company = _company(1, "Respawn Pvt Ltd")
+    ledger = _ledger(1, company.id, "Acme Stores")
+    db_session.add_all([user, company, ledger])
+    db_session.add_all([
+        Payment(
+            company_id=company.id,
+            ledger_id=ledger.id,
+            voucher_type="opening_balance",
+            amount=opening,
+            date=datetime(2026, 4, 1, 0, 0, 0),
+            created_by=user.id,
+            status="active",
+        ),
+        # Later in the day than the opening voucher, so a plain sort puts it first.
+        _invoice(ledger, "S-001", "sales", 250, datetime(2026, 4, 1, 0, 0, 0)),
+        Payment(
+            company_id=company.id,
+            ledger_id=ledger.id,
+            voucher_type="receipt",
+            amount=100,
+            date=datetime(2026, 4, 1, 9, 0, 0),
+            payment_number="RCPT-001",
+            created_by=user.id,
+            status="active",
+        ),
+    ])
+    db_session.commit()
+    return ledger
+
+
+def test_statement_json_counts_an_opening_voucher_on_the_first_day_as_the_opening(client, db_session):
+    _seed_opening_voucher_ledger(db_session)
+
+    body = client.get("/api/ledgers/1/statement", params=FY).json()
+
+    assert body["opening_balance"] == 1000.10
+    assert body["period_debit"] == 250
+    assert body["period_credit"] == 100
+    assert body["closing_balance"] == 1150.10
+    assert [entry["voucher_type"] for entry in body["entries"]] == ["Sales", "Receipt"]
+
+
+def test_statement_csv_has_a_single_opening_row_first(client, db_session):
+    _seed_opening_voucher_ledger(db_session)
+
+    response = client.get("/api/ledgers/1/statement/csv", params=FY)
+
+    assert _rows(response) == [
+        ["Date", "Voucher Type", "Reference", "Particulars", "Debit", "Credit", "Balance", "Dr/Cr"],
+        ["2026-04-01", "", "", "Opening Balance", "", "", "1000.10", "Dr"],
+        ["2026-04-01", "Sales", "S-001", "Acme Stores", "250.00", "", "1250.10", "Dr"],
+        ["2026-04-01", "Receipt", "RCPT-001", "Receipt", "", "100.00", "1150.10", "Dr"],
+        [],
+        ["", "", "", "Totals", "250.00", "100.00", "1150.10", "Dr"],
+    ]
+
+
+def test_statement_pdf_shows_the_opening_voucher_as_the_opening(client, db_session):
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    _seed_opening_voucher_ledger(db_session)
+
+    response = client.get("/api/ledgers/1/statement/pdf", params=FY)
+
+    assert response.status_code == 200, response.text
+    text = " ".join(page.extract_text() for page in PdfReader(BytesIO(response.content)).pages)
+    assert "1,000.10" in text
+    # The label in the summary block, and no second "Opening Balance" voucher row.
+    assert text.upper().count("OPENING BALANCE") == 1
+
+
+def test_a_credit_opening_voucher_on_the_first_day_is_the_opening_too(client, db_session):
+    _seed_opening_voucher_ledger(db_session, opening=-300)
+
+    body = client.get("/api/ledgers/1/statement", params=FY).json()
+
+    assert body["opening_balance"] == -300
+    assert body["period_debit"] == 250
+    assert body["closing_balance"] == -150
+
+
+def test_a_statement_starting_mid_year_is_unchanged_by_the_opening_voucher(client, db_session):
+    _seed_opening_voucher_ledger(db_session)
+
+    body = client.get("/api/ledgers/1/statement", params={"from_date": "2026-05-01", "to_date": "2027-03-31"}).json()
+
+    assert body["opening_balance"] == 1150.10
+    assert body["period_debit"] == 0
+    assert body["period_credit"] == 0
+    assert body["entries"] == []

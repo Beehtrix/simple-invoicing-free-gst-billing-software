@@ -1197,3 +1197,103 @@ def test_posting_a_receipt_below_half_a_paisa_is_a_422(client):
     response = client.post("/api/payments/", json={"voucher_type": "receipt", "amount": 0.004})
     assert response.status_code == 422, response.text
     assert "greater than 0" in response.text
+
+
+# ---------------------------------------------------------------------------
+# #1316: a timezone-aware date is the India calendar date, in the check and the store
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def two_fys(client):
+    from quotation_helpers import GST_MH, create_ledger, ok
+
+    ok(client.put("/api/company/", json={
+        "name": "Acme Traders", "address": "1 Market Road", "gst": GST_MH, "phone_number": "9876543210",
+        "currency_code": "INR", "email": "hello@acme.example", "website": "", "bank_name": "",
+        "branch_name": "", "account_name": "", "account_number": "", "ifsc_code": "",
+    }))
+    for label, start, active in (("2025-26", 2025, False), ("2026-27", 2026, True)):
+        fy = ok(client.post("/api/financial-years/", json={
+            "label": label,
+            "start_date": f"{start}-04-01",
+            "end_date": f"{start + 1}-03-31",
+        }), 201)
+        if active:
+            ok(client.put(f"/api/financial-years/{fy['id']}/activate"))
+    return SimpleNamespace(client=client, ledger=create_ledger(client)["id"])
+
+
+def _post_receipt(s, when: str):
+    """POST a receipt and return (response, tzinfo of the date handed to the database)."""
+    from sqlalchemy import event
+
+    seen = []
+
+    def capture(_mapper, _connection, target):
+        seen.append(target.date.tzinfo)
+
+    event.listen(Payment, "before_insert", capture)
+    try:
+        response = s.client.post("/api/payments/", json={
+            "ledger_id": s.ledger, "voucher_type": "receipt", "amount": 100, "date": when, "mode": "bank",
+        })
+    finally:
+        event.remove(Payment, "before_insert", capture)
+    return response, seen
+
+
+@pytest.mark.parametrize(
+    "when",
+    [
+        "2026-04-01T00:00:00+05:30",  # the issue: midnight IST on 1 April
+        "2026-03-31T20:00:00-05:00",  # 01:00 UTC and 06:30 IST on 1 April
+        "2026-03-31T19:00:00Z",  # 00:30 IST on 1 April
+    ],
+)
+def test_an_aware_payment_date_is_the_india_calendar_date(two_fys, when):
+    s = two_fys
+    response, tzinfos = _post_receipt(s, when)
+
+    assert response.status_code == 200, response.text
+    # Stored as naive India wall-clock time, not an aware value the database
+    # may convert to UTC (which moves a 00:00 IST payment to 18:30 the day before).
+    assert tzinfos == [None]
+    assert response.json()["date"].startswith("2026-04-01")
+    assert response.json()["payment_number"].startswith("REC-2026") or "2026" in response.json()["payment_number"]
+
+    fy_2026 = next(fy for fy in s.client.get("/api/financial-years/").json() if fy["label"].endswith("2026-27"))
+    assert response.json()["financial_year_id"] == fy_2026["id"]
+
+    book = s.client.get("/api/ledgers/day-book", params={"from_date": "2026-04-01", "to_date": "2026-04-01"}).json()
+    assert [e["entry_type"] for e in book["entries"]] == ["payment"]
+    march = s.client.get("/api/ledgers/day-book", params={"from_date": "2026-03-31", "to_date": "2026-03-31"}).json()
+    assert march["entries"] == []
+
+    statement = s.client.get(
+        f"/api/ledgers/{s.ledger}/statement", params={"from_date": "2026-04-01", "to_date": "2027-03-31"}
+    ).json()
+    assert statement["opening_balance"] == 0
+
+
+def test_an_aware_date_that_is_still_31_march_in_india_stays_in_the_old_year(two_fys):
+    s = two_fys
+    response, tzinfos = _post_receipt(s, "2026-03-31T23:59:00+05:30")
+
+    assert response.status_code == 200, response.text
+    assert tzinfos == [None]
+    assert response.json()["date"].startswith("2026-03-31T23:59")
+    fy_2025 = next(fy for fy in s.client.get("/api/financial-years/").json() if fy["label"].endswith("2025-26"))
+    assert response.json()["financial_year_id"] == fy_2025["id"]
+
+
+def test_editing_a_payment_to_an_aware_date_stores_the_india_date(two_fys):
+    s = two_fys
+    created, _ = _post_receipt(s, "2026-04-05T10:00:00")
+    assert created.status_code == 200, created.text
+
+    response = s.client.put(f"/api/payments/{created.json()['id']}", json={
+        "voucher_type": "receipt", "amount": 100, "mode": "bank", "date": "2026-04-01T00:00:00+05:30",
+    })
+
+    assert response.status_code == 200, response.text
+    assert response.json()["date"].startswith("2026-04-01T00:00:00")

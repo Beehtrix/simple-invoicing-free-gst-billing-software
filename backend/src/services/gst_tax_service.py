@@ -34,6 +34,18 @@ def to_india_date(value: datetime | None) -> date | None:
     return value.replace(tzinfo=timezone.utc).astimezone(IST).date() if value else None
 
 
+def to_india_naive(value: datetime) -> datetime:
+    """A datetime as naive India wall-clock time, the form date columns are stored and compared in.
+
+    A timezone-aware value is converted to IST first, so 2026-04-01T00:00:00+05:30
+    stays 1 April instead of becoming 18:30 on 31 March when the database converts
+    it to UTC. A naive value is already India time and is returned unchanged.
+    """
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(IST).replace(tzinfo=None)
+
+
 def is_interstate_supply(company_gst: str | None, ledger_gst: str | None) -> bool:
     """
     Check if the invoice is for an interstate supply based on GST state codes.

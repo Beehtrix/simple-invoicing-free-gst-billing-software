@@ -399,10 +399,7 @@ class InventoryManager:
         serial step moved (#1353): a unit written off before the cancel is no
         longer in stock to remove, and restore brings back only the units cancel
         voided. Units billed beyond the linked rows (added while tracking was
-        off) carry no serial row and move in full. A linked row counts toward the
-        bill whether it is in stock, written off or returned to the supplier;
-        a row voided by reconciliation is unlinked from the purchase, so it does
-        not. Products with no linked rows,
+        off) carry no serial row and move in full. Products with no linked rows,
         and sales, are left to the billed quantity (an empty result).
         """
         if invoice.voucher_type != "purchase" or serial_units is None:

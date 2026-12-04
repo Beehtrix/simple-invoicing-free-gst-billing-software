@@ -20,6 +20,7 @@ silently make the index fully unique and refuse to re-register a voided serial.
 """
 
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     ForeignKey,
@@ -55,6 +56,11 @@ class ProductSerial(Base):
         Integer, ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True
     )
     note = Column(Text, nullable=True)
+    # Set when cancelling the purchase voided this unit, so restoring that
+    # purchase revives it and not a unit written off or returned before (#1353).
+    voided_by_cancel = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

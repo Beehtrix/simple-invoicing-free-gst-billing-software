@@ -524,8 +524,13 @@ class SerialManager:
                     invoice_id=invoice.id,
                 )
 
-    def reverse_invoice_serials(self, invoice: Invoice) -> None:
+    def reverse_invoice_serials(self, invoice: Invoice) -> dict[int, int]:
         """Undo the serial effect of *invoice*.  Used when cancelling.
+
+        Returns ``{product_id: units}`` for a purchase: the units this cancel took
+        out of stock. The stock to remove is that count, not the billed quantity,
+        because a unit already written off is no longer in stock to remove (#1353).
+        A sale returns ``{}``.
 
         A cancelled purchase voids the units it brought in, and refuses outright
         if any of them has already gone out to a customer.  A cancelled sale
@@ -546,8 +551,9 @@ class SerialManager:
                 action="cancel it",
             )
         rows = self._invoice_rows(invoice, include_void=False)
+        removed: dict[int, int] = {}
         if not rows:
-            return
+            return removed
 
         if invoice.voucher_type == "purchase":
             for row in rows:
@@ -569,14 +575,23 @@ class SerialManager:
                     )
             for row in rows:
                 row.status = STATUS_VOID
+                # Remembered so restore revives these units and not one that was
+                # written off or returned before the cancel (#1353).
+                row.voided_by_cancel = True
+                removed[row.product_id] = removed.get(row.product_id, 0) + 1
         else:
             for row in rows:
                 if row.status == STATUS_SOLD:
                     row.status = STATUS_IN_STOCK
         self.db.flush()
+        return removed
 
-    def restore_invoice_serials(self, invoice: Invoice, *, company_id: int) -> None:
-        """Re-apply the serial effect of a previously-cancelled *invoice*."""
+    def restore_invoice_serials(self, invoice: Invoice, *, company_id: int) -> dict[int, int]:
+        """Re-apply the serial effect of a previously-cancelled *invoice*.
+
+        Returns ``{product_id: units}`` for a purchase: the units brought back into
+        stock, which is the stock to add (#1353). A sale returns ``{}``.
+        """
         logger.info(
             "serials: restoring invoice_id=%s company_id=%s",
             invoice.id,
@@ -586,8 +601,9 @@ class SerialManager:
             voided = [
                 row
                 for row in self._invoice_rows(invoice, include_void=True)
-                if row.status == STATUS_VOID
+                if row.status == STATUS_VOID and row.voided_by_cancel
             ]
+            revived: dict[int, int] = {}
             for row in voided:
                 clash = self._live_row(row.serial_number, company_id)
                 if clash is not None:
@@ -603,10 +619,12 @@ class SerialManager:
                         detail=f"{detail}. Remove it there before restoring this purchase",
                     )
                 row.status = STATUS_IN_STOCK
+                row.voided_by_cancel = False
+                revived[row.product_id] = revived.get(row.product_id, 0) + 1
                 # Flush per row so the partial unique index sees each one before
                 # the next is checked.
                 self.db.flush()
-            return
+            return revived
 
         self._require_unserialed_lines(
             invoice,
@@ -658,6 +676,7 @@ class SerialManager:
                 row.status = STATUS_SOLD
                 row.sales_invoice_id = invoice.id
         self.db.flush()
+        return {}
 
     def _restore_billed(
         self,

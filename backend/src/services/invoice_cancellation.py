@@ -58,8 +58,8 @@ def cancel_invoice_record(db: Session, invoice: Invoice) -> Invoice:
     processor = InvoiceProcessor(db)
     # Serials first: cancelling a purchase whose units are already sold is
     # refused, and that message is more useful than a stock shortfall.
-    processor.reverse_serials(invoice)
-    processor.reverse_inventory(invoice)
+    serial_units = processor.reverse_serials(invoice)
+    processor.reverse_inventory(invoice, serial_units=serial_units)
     invoice.status = "cancelled"
     invoice.cancelled_at = datetime.utcnow()
     # A cancelled bill ends its monthly series (#1225); restoring it does not restart it.

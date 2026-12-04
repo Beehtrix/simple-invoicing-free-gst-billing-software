@@ -310,11 +310,35 @@ class InventoryManager:
             )
         return policy
 
-    def reverse_invoice_inventory(self, invoice: Invoice) -> None:
+    @staticmethod
+    def _purchase_quantity(
+        item: InvoiceItem,
+        invoice: Invoice,
+        serial_units: dict[int, int] | None,
+        counted: set[int],
+    ) -> Decimal:
+        """The stock a purchase line puts in or takes out when cancelled or restored.
+
+        A serial-tracked product moves only the units the serial step moved, once
+        per product (#1353): a unit written off before the cancel is no longer in
+        stock to remove, and restore brings back only the units cancel voided.
+        """
+        if invoice.voucher_type == "purchase" and serial_units and item.product_id in serial_units:
+            if item.product_id in counted:
+                return Decimal(0)
+            counted.add(item.product_id)
+            return Decimal(serial_units[item.product_id])
+        return Decimal(str(item.quantity))
+
+    def reverse_invoice_inventory(
+        self, invoice: Invoice, *, serial_units: dict[int, int] | None = None
+    ) -> None:
         """Undo the inventory effect of all line items on *invoice*.
 
-        Used when cancelling an invoice.
+        Used when cancelling an invoice.  *serial_units* is what the serial
+        reversal returned: the units of each tracked product it took off a purchase.
         """
+        counted: set[int] = set()
         logger.info(
             "inventory: reversing invoice_id=%s voucher_type=%s",
             invoice.id,
@@ -327,11 +351,10 @@ class InventoryManager:
             if not self.line_moved_stock(item, product):
                 continue
 
-            reverse_delta = (
-                Decimal(str(item.quantity))
-                if invoice.voucher_type == "sales"
-                else -Decimal(str(item.quantity))
-            )
+            quantity = self._purchase_quantity(item, invoice, serial_units, counted)
+            reverse_delta = quantity if invoice.voucher_type == "sales" else -quantity
+            if reverse_delta == 0:
+                continue
             self.update_quantity(
                 item.product_id,
                 reverse_delta,
@@ -341,12 +364,18 @@ class InventoryManager:
             )
 
     def restore_invoice_inventory(
-        self, invoice: Invoice, *, company_id: int
+        self,
+        invoice: Invoice,
+        *,
+        company_id: int,
+        serial_units: dict[int, int] | None = None,
     ) -> None:
         """Re-apply the inventory effect of a previously-cancelled invoice.
 
-        Used when restoring an invoice.
+        Used when restoring an invoice.  *serial_units* is what the serial restore
+        returned: the units of each tracked product it brought back on a purchase.
         """
+        counted: set[int] = set()
         logger.info(
             "inventory: restoring invoice_id=%s company_id=%s",
             invoice.id,
@@ -359,11 +388,10 @@ class InventoryManager:
             if not self.line_moved_stock(item, product):
                 continue
 
-            restore_delta = (
-                -Decimal(str(item.quantity))
-                if invoice.voucher_type == "sales"
-                else Decimal(str(item.quantity))
-            )
+            quantity = self._purchase_quantity(item, invoice, serial_units, counted)
+            restore_delta = -quantity if invoice.voucher_type == "sales" else quantity
+            if restore_delta == 0:
+                continue
             self.update_quantity(
                 item.product_id,
                 restore_delta,

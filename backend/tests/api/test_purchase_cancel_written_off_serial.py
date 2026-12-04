@@ -157,3 +157,57 @@ def test_quantity_edited_below_the_linked_rows_with_tracking_off(client, db_sess
     assert _inventory_quantity(db_session, product) == Decimal("0")
     assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
     assert _inventory_quantity(db_session, product) == Decimal("1")
+
+
+def _purchase_edited_below_rows_then_tracking_back_on(client, db_session, sku):
+    """Buy R1 and R2, edit the bill to 1 with tracking off, then re-enable tracking
+    through the product save keeping R1, so ``keep_only`` voids R2."""
+    supplier = _create_ledger(client, name=f"{sku} Supplier")
+    product = _create_product(client, db_session, sku=sku)
+    purchase = _create_invoice(client, supplier, "purchase", product, 2, ["R1", "R2"])
+    _tracking_off(client, product)
+    _update_invoice(client, purchase["id"], supplier, "purchase", product, 1)
+    response = client.put(
+        f"/api/products/{product}",
+        json=_product_put_payload(track_serials=True, serial_numbers=["R1"]),
+    )
+    assert response.status_code == 200, response.text
+    assert _inventory_quantity(db_session, product) == Decimal("1")
+    assert assert_serial_invariant(db_session, product) == 1
+    return product, purchase
+
+
+def test_cancel_after_tracking_reenabled_below_the_linked_rows(client, db_session):
+    product, purchase = _purchase_edited_below_rows_then_tracking_back_on(
+        client, db_session, "SER-1353-REENABLE"
+    )
+
+    assert client.delete(f"/api/invoices/{purchase['id']}").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("0")
+    assert assert_serial_invariant(db_session, product) == 0
+
+    assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
+    assert _inventory_quantity(db_session, product) == assert_serial_invariant(
+        db_session, product
+    )
+
+
+def test_cancel_after_reenable_and_a_write_off_adds_no_stock(client, db_session):
+    product, purchase = _purchase_edited_below_rows_then_tracking_back_on(
+        client, db_session, "SER-1353-REENABLE-WO"
+    )
+    response = client.post(
+        "/api/inventory/adjust",
+        json={"product_id": product, "quantity": -1, "serial_numbers": ["R1"], "note": "lost"},
+    )
+    assert response.status_code == 200, response.text
+    assert _inventory_quantity(db_session, product) == Decimal("0")
+    assert assert_serial_invariant(db_session, product) == 0
+
+    assert client.delete(f"/api/invoices/{purchase['id']}").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("0")
+    assert assert_serial_invariant(db_session, product) == 0
+
+    assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("0")
+    assert assert_serial_invariant(db_session, product) == 0

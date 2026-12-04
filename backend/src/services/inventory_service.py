@@ -414,12 +414,19 @@ class InventoryManager:
             return {}
         billed: dict[int, Decimal] = defaultdict(Decimal)
         for item in invoice.items:
-            if item.product_id in linked:
+            if item.product_id not in linked:
+                continue
+            product = self._get_product(
+                item.product_id, invoice.company_id, f"reading invoice {invoice.id}"
+            )
+            if self.line_moved_stock(item, product):
                 billed[item.product_id] += Decimal(str(item.quantity))
         return {
-            product_id: Decimal(serial_units.get(product_id, 0))
-            + billed[product_id]
-            - Decimal(count)
+            product_id: min(
+                billed[product_id],
+                Decimal(serial_units.get(product_id, 0))
+                + max(Decimal(0), billed[product_id] - Decimal(count)),
+            )
             for product_id, count in linked.items()
             if product_id in billed
         }

@@ -1106,6 +1106,10 @@ class SerialManager:
             if row.serial_number.upper() in keep:
                 continue
             row.status = STATUS_VOID
+            # Reconciliation, not a unit leaving the bill: unlink it so the
+            # purchase that carried it no longer counts it toward its quantity,
+            # which cancel and restore read to size the stock they move (#1353).
+            row.purchase_invoice_id = None
             if note:
                 row.note = note
             voided += 1

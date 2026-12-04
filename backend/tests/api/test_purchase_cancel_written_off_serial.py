@@ -141,3 +141,19 @@ def test_a_purchase_saved_untracked_cancels_in_full_after_tracking_is_enabled(cl
     assert _inventory_quantity(db_session, product) == Decimal("0")
     assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
     assert _inventory_quantity(db_session, product) == Decimal("3")
+
+
+def test_quantity_edited_below_the_linked_rows_with_tracking_off(client, db_session):
+    supplier = _create_ledger(client, name="SER-1353-EDITED Supplier")
+    product = _create_product(client, db_session, sku="SER-1353-EDITED")
+    purchase = _create_invoice(client, supplier, "purchase", product, 2, ["E1", "E2"])
+    _tracking_off(client, product)
+    _update_invoice(client, purchase["id"], supplier, "purchase", product, 1)
+    assert _inventory_quantity(db_session, product) == Decimal("1")
+    db_session.query(Product).filter(Product.id == product).update({"track_serials": True})
+    db_session.commit()
+
+    assert client.delete(f"/api/invoices/{purchase['id']}").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("0")
+    assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("1")

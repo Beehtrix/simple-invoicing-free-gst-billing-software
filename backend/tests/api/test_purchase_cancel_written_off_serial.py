@@ -12,11 +12,14 @@ from test_serials import (
     _create_ledger,
     _create_product,
     _inventory_quantity,
+    _product_put_payload,
     _serial_row,
     _stock_of,
+    _update_invoice,
     assert_serial_invariant,
 )
 
+from src.models.product import Product
 from src.models.product_serial import STATUS_IN_STOCK, STATUS_VOID
 
 
@@ -83,3 +86,58 @@ def test_a_purchase_with_every_unit_in_stock_cancels_and_restores_as_before(clie
     assert assert_serial_invariant(db_session, product) == 0
     assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
     assert assert_serial_invariant(db_session, product) == 2
+
+
+def _tracking_off(client, product):
+    response = client.put(
+        f"/api/products/{product}",
+        json=_product_put_payload(track_serials=False, serial_numbers=None),
+    )
+    assert response.status_code == 200, response.text
+
+
+def test_units_added_while_tracking_was_off_move_with_the_cancel(client, db_session):
+    supplier = _create_ledger(client, name="SER-1353-UNTRACKED Supplier")
+    product = _create_product(client, db_session, sku="SER-1353-UNTRACKED")
+    purchase = _create_invoice(client, supplier, "purchase", product, 2, ["U1", "U2"])
+    _tracking_off(client, product)
+    _update_invoice(client, purchase["id"], supplier, "purchase", product, 3)
+    assert _inventory_quantity(db_session, product) == Decimal("3")
+
+    assert client.delete(f"/api/invoices/{purchase['id']}").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("0")
+
+    assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("3")
+
+
+def test_untracked_units_and_a_written_off_unit_together(client, db_session):
+    supplier = _create_ledger(client, name="SER-1353-MIXED Supplier")
+    product = _create_product(client, db_session, sku="SER-1353-MIXED")
+    purchase = _create_invoice(client, supplier, "purchase", product, 2, ["M1", "M2"])
+    response = client.post(
+        "/api/inventory/adjust",
+        json={"product_id": product, "quantity": -1, "serial_numbers": ["M2"], "note": "lost"},
+    )
+    assert response.status_code == 200, response.text
+    _tracking_off(client, product)
+    _update_invoice(client, purchase["id"], supplier, "purchase", product, 3)
+    assert _inventory_quantity(db_session, product) == Decimal("2")
+
+    assert client.delete(f"/api/invoices/{purchase['id']}").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("0")
+    assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("2")
+
+
+def test_a_purchase_saved_untracked_cancels_in_full_after_tracking_is_enabled(client, db_session):
+    supplier = _create_ledger(client, name="SER-1353-LATE Supplier")
+    product = _create_product(client, db_session, sku="SER-1353-LATE", track_serials=False)
+    purchase = _create_invoice(client, supplier, "purchase", product, 3)
+    db_session.query(Product).filter(Product.id == product).update({"track_serials": True})
+    db_session.commit()
+
+    assert client.delete(f"/api/invoices/{purchase['id']}").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("0")
+    assert client.post(f"/api/invoices/{purchase['id']}/restore").status_code == 200
+    assert _inventory_quantity(db_session, product) == Decimal("3")

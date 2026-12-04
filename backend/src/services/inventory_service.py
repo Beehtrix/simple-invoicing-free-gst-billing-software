@@ -395,13 +395,36 @@ class InventoryManager:
     ) -> dict[int, Decimal]:
         """product_id -> the stock a purchase puts in or takes out on cancel or restore.
 
-        A serial-tracked product moves only the units the serial step moved (#1353):
-        a unit written off before the cancel is no longer in stock to remove, and
-        restore brings back only the units cancel voided.
+        A product with serial rows linked to the purchase moves the units the
+        serial step moved (#1353): a unit written off before the cancel is no
+        longer in stock to remove, and restore brings back only the units cancel
+        voided. Units billed beyond the linked rows (added while tracking was
+        off) carry no serial row and move in full. Products with no linked rows,
+        and sales, are left to the billed quantity (an empty result).
         """
-        if invoice.voucher_type != "purchase" or not serial_units:
+        if invoice.voucher_type != "purchase" or serial_units is None:
             return {}
-        return {product_id: Decimal(units) for product_id, units in serial_units.items()}
+        linked = dict(
+            self.db.query(ProductSerial.product_id, func.count(ProductSerial.id))
+            .filter(ProductSerial.purchase_invoice_id == invoice.id)
+            .group_by(ProductSerial.product_id)
+            .all()
+        )
+        if not linked:
+            return {}
+        billed: dict[int, Decimal] = defaultdict(Decimal)
+        for item in invoice.items:
+            if item.product_id in linked:
+                billed[item.product_id] += Decimal(str(item.quantity))
+        return {
+            product_id: Decimal(serial_units.get(product_id, 0))
+            + billed[product_id]
+            - Decimal(count)
+            for product_id, count in linked.items()
+            if product_id in billed
+        }
+
+
 
 
     def reverse_invoice_inventory(

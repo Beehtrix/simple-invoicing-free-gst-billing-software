@@ -15,13 +15,14 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import case
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from src.core.document_limits import QUANTITY_STORAGE_CUTOFF
 from src.models.inventory import Inventory
 from src.models.invoice import Invoice, InvoiceItem
 from src.models.product import Product
+from src.models.product_serial import ProductSerial
 from src.schemas.invoice import InvoiceCreate
 from src.services.company_access import company_scope
 
@@ -310,25 +311,39 @@ class InventoryManager:
             )
         return policy
 
-    @staticmethod
-    def _purchase_quantity(
-        item: InvoiceItem,
-        invoice: Invoice,
-        serial_units: dict[int, int] | None,
-        counted: set[int],
-    ) -> Decimal:
-        """The stock a purchase line puts in or takes out when cancelled or restored.
+    def _purchase_quantities(
+        self, invoice: Invoice, serial_units: dict[int, int] | None
+    ) -> dict[int, Decimal]:
+        """product_id -> the stock a purchase puts in or takes out on cancel or restore.
 
-        A serial-tracked product moves only the units the serial step moved, once
-        per product (#1353): a unit written off before the cancel is no longer in
-        stock to remove, and restore brings back only the units cancel voided.
+        A product with serial rows linked to the purchase moves the units the
+        serial step moved (#1353): a unit written off before the cancel is no
+        longer in stock to remove, and restore brings back only the units cancel
+        voided. Units billed beyond the linked rows (added while tracking was
+        off) carry no serial row and move in full. Products with no linked rows,
+        and sales, are left to the billed quantity (an empty result).
         """
-        if invoice.voucher_type == "purchase" and serial_units and item.product_id in serial_units:
-            if item.product_id in counted:
-                return Decimal(0)
-            counted.add(item.product_id)
-            return Decimal(serial_units[item.product_id])
-        return Decimal(str(item.quantity))
+        if invoice.voucher_type != "purchase" or serial_units is None:
+            return {}
+        linked = dict(
+            self.db.query(ProductSerial.product_id, func.count(ProductSerial.id))
+            .filter(ProductSerial.purchase_invoice_id == invoice.id)
+            .group_by(ProductSerial.product_id)
+            .all()
+        )
+        if not linked:
+            return {}
+        billed: dict[int, Decimal] = defaultdict(Decimal)
+        for item in invoice.items:
+            if item.product_id in linked:
+                billed[item.product_id] += Decimal(str(item.quantity))
+        return {
+            product_id: Decimal(serial_units.get(product_id, 0))
+            + billed[product_id]
+            - Decimal(count)
+            for product_id, count in linked.items()
+            if product_id in billed
+        }
 
     def reverse_invoice_inventory(
         self, invoice: Invoice, *, serial_units: dict[int, int] | None = None
@@ -339,6 +354,7 @@ class InventoryManager:
         reversal returned: the units of each tracked product it took off a purchase.
         """
         counted: set[int] = set()
+        by_product = self._purchase_quantities(invoice, serial_units)
         logger.info(
             "inventory: reversing invoice_id=%s voucher_type=%s",
             invoice.id,
@@ -351,7 +367,13 @@ class InventoryManager:
             if not self.line_moved_stock(item, product):
                 continue
 
-            quantity = self._purchase_quantity(item, invoice, serial_units, counted)
+            if item.product_id in by_product:
+                if item.product_id in counted:
+                    continue
+                counted.add(item.product_id)
+                quantity = by_product[item.product_id]
+            else:
+                quantity = Decimal(str(item.quantity))
             reverse_delta = quantity if invoice.voucher_type == "sales" else -quantity
             if reverse_delta == 0:
                 continue
@@ -376,6 +398,7 @@ class InventoryManager:
         returned: the units of each tracked product it brought back on a purchase.
         """
         counted: set[int] = set()
+        by_product = self._purchase_quantities(invoice, serial_units)
         logger.info(
             "inventory: restoring invoice_id=%s company_id=%s",
             invoice.id,
@@ -388,7 +411,13 @@ class InventoryManager:
             if not self.line_moved_stock(item, product):
                 continue
 
-            quantity = self._purchase_quantity(item, invoice, serial_units, counted)
+            if item.product_id in by_product:
+                if item.product_id in counted:
+                    continue
+                counted.add(item.product_id)
+                quantity = by_product[item.product_id]
+            else:
+                quantity = Decimal(str(item.quantity))
             restore_delta = -quantity if invoice.voucher_type == "sales" else quantity
             if restore_delta == 0:
                 continue

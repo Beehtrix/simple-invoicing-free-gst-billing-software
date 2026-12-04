@@ -15,13 +15,14 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import case
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from src.core.document_limits import QUANTITY_STORAGE_CUTOFF
 from src.models.inventory import Inventory
 from src.models.invoice import Invoice, InvoiceItem
 from src.models.product import Product
+from src.models.product_serial import ProductSerial
 from src.schemas.invoice import InvoiceCreate
 from src.services.company_access import company_scope
 
@@ -389,11 +390,29 @@ class InventoryManager:
             totals[item.product_id] += Decimal(str(item.quantity))
         return totals, products
 
-    def reverse_invoice_inventory(self, invoice: Invoice) -> None:
+    def _purchase_quantities(
+        self, invoice: Invoice, serial_units: dict[int, int] | None
+    ) -> dict[int, Decimal]:
+        """product_id -> the stock a purchase puts in or takes out on cancel or restore.
+
+        A serial-tracked product moves only the units the serial step moved (#1353):
+        a unit written off before the cancel is no longer in stock to remove, and
+        restore brings back only the units cancel voided.
+        """
+        if invoice.voucher_type != "purchase" or not serial_units:
+            return {}
+        return {product_id: Decimal(units) for product_id, units in serial_units.items()}
+
+
+    def reverse_invoice_inventory(
+        self, invoice: Invoice, *, serial_units: dict[int, int] | None = None
+    ) -> None:
         """Undo the inventory effect of all line items on *invoice*.
 
-        Used when cancelling an invoice.
+        Used when cancelling an invoice.  *serial_units* is what the serial
+        reversal returned: the units of each tracked product it took off a purchase.
         """
+        by_product = self._purchase_quantities(invoice, serial_units)
         logger.info(
             "inventory: reversing invoice_id=%s voucher_type=%s",
             invoice.id,
@@ -404,6 +423,9 @@ class InventoryManager:
         )
         sign = Decimal(1) if invoice.voucher_type == "sales" else Decimal(-1)
         for product_id, quantity in totals.items():
+            quantity = by_product.get(product_id, quantity)
+            if quantity == 0:
+                continue
             self.update_quantity(
                 product_id,
                 sign * quantity,
@@ -415,12 +437,18 @@ class InventoryManager:
             )
 
     def restore_invoice_inventory(
-        self, invoice: Invoice, *, company_id: int
+        self,
+        invoice: Invoice,
+        *,
+        company_id: int,
+        serial_units: dict[int, int] | None = None,
     ) -> None:
         """Re-apply the inventory effect of a previously-cancelled invoice.
 
-        Used when restoring an invoice.
+        Used when restoring an invoice.  *serial_units* is what the serial restore
+        returned: the units of each tracked product it brought back on a purchase.
         """
+        by_product = self._purchase_quantities(invoice, serial_units)
         logger.info(
             "inventory: restoring invoice_id=%s company_id=%s",
             invoice.id,
@@ -431,6 +459,9 @@ class InventoryManager:
         )
         sign = Decimal(-1) if invoice.voucher_type == "sales" else Decimal(1)
         for product_id, quantity in totals.items():
+            quantity = by_product.get(product_id, quantity)
+            if quantity == 0:
+                continue
             self.update_quantity(
                 product_id,
                 sign * quantity,

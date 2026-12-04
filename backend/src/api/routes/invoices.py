@@ -1101,10 +1101,12 @@ def restore_invoice(
         require_restorable(db, source_quotation, invoice)
         require_challan_restorable(db, source_challan, invoice)
         processor = InvoiceProcessor(db)
-        processor.restore_serials(invoice, company_id=active_company.id)
+        serial_units = processor.restore_serials(invoice, company_id=active_company.id)
         # Release the challan's hold before the invoice takes its own goods out.
         close_challan_after_invoice_restored(db, source_challan, invoice)
-        processor.restore_inventory(invoice, company_id=active_company.id)
+        processor.restore_inventory(
+            invoice, company_id=active_company.id, serial_units=serial_units
+        )
         invoice.status = "active"
         invoice.cancelled_at = None
         close_after_invoice_restored(source_quotation)

@@ -172,21 +172,33 @@ class InvoiceProcessor:
     # Inventory helpers — delegate to InventoryManager
     # ------------------------------------------------------------------
 
-    def reverse_inventory(self, invoice: Invoice) -> None:
+    def reverse_inventory(
+        self, invoice: Invoice, *, serial_units: dict[int, int] | None = None
+    ) -> None:
         """Undo the inventory effect of an existing invoice's line items.
 
         Used when cancelling an invoice.  Delegates to
-        :meth:`InventoryManager.reverse_invoice_inventory`.
+        :meth:`InventoryManager.reverse_invoice_inventory`.  *serial_units* is
+        what :meth:`reverse_serials` returned.
         """
-        self.inventory.reverse_invoice_inventory(invoice)
+        self.inventory.reverse_invoice_inventory(invoice, serial_units=serial_units)
 
-    def restore_inventory(self, invoice: Invoice, *, company_id: int) -> None:
+    def restore_inventory(
+        self,
+        invoice: Invoice,
+        *,
+        company_id: int,
+        serial_units: dict[int, int] | None = None,
+    ) -> None:
         """Re-apply the inventory effect of a previously-cancelled invoice.
 
         Used when restoring an invoice.  Delegates to
-        :meth:`InventoryManager.restore_invoice_inventory`.
+        :meth:`InventoryManager.restore_invoice_inventory`.  *serial_units* is
+        what :meth:`restore_serials` returned.
         """
-        self.inventory.restore_invoice_inventory(invoice, company_id=company_id)
+        self.inventory.restore_invoice_inventory(
+            invoice, company_id=company_id, serial_units=serial_units
+        )
 
     def apply_inventory_delta_for_update(
         self,
@@ -206,21 +218,21 @@ class InvoiceProcessor:
     # Serial helpers — delegate to SerialManager
     # ------------------------------------------------------------------
 
-    def reverse_serials(self, invoice: Invoice) -> None:
+    def reverse_serials(self, invoice: Invoice) -> dict[int, int]:
         """Undo the serial effect of an existing invoice's line items.
 
         Used when cancelling an invoice.  Delegates to
         :meth:`SerialManager.reverse_invoice_serials`.
         """
-        self.serials.reverse_invoice_serials(invoice)
+        return self.serials.reverse_invoice_serials(invoice)
 
-    def restore_serials(self, invoice: Invoice, *, company_id: int) -> None:
+    def restore_serials(self, invoice: Invoice, *, company_id: int) -> dict[int, int]:
         """Re-apply the serial effect of a previously-cancelled invoice.
 
         Used when restoring an invoice.  Delegates to
         :meth:`SerialManager.restore_invoice_serials`.
         """
-        self.serials.restore_invoice_serials(invoice, company_id=company_id)
+        return self.serials.restore_invoice_serials(invoice, company_id=company_id)
 
     def apply_serial_delta_for_update(
         self,
